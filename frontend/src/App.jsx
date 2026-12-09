@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { BrowserRouter, NavLink, Route, Routes, useNavigate, useParams } from 'react-router-dom'
 import { motion } from 'framer-motion'
 import {
@@ -410,60 +410,290 @@ function MockExamRoute() {
 }
 
 function MockExam({ level = 'HSK1' }) {
-  const durationSeconds = level === 'HSK1' ? 35 * 60 : 55 * 60
   const student = useMemo(() => JSON.parse(localStorage.getItem('hsk_student') || 'null'), [])
+  const navigate = useNavigate()
   const examKey = `hsk.exam.${student?.internal_id || 'guest'}.${level}`
-  const savedStartTime = useMemo(
-    () => Number(localStorage.getItem(examKey)) || null,
-    [examKey],
-  )
-  const [startedAt, setStartedAt] = useState(() => {
-    return savedStartTime && Date.now() - savedStartTime < durationSeconds * 1000
-      ? savedStartTime
-      : null
-  })
-  const [seconds, setSeconds] = useState(() => startedAt
-    ? Math.max(0, durationSeconds - Math.floor((Date.now() - startedAt) / 1000))
-    : durationSeconds)
-  const [expired, setExpired] = useState(() =>
-    Boolean(savedStartTime && Date.now() - savedStartTime >= durationSeconds * 1000)
-  )
-  const [suspended, setSuspended] = useState(false)
+  const [attempt, setAttempt] = useState(null)
+  const [answers, setAnswers] = useState({})
+  const [questionIndex, setQuestionIndex] = useState(0)
+  const [seconds, setSeconds] = useState(null)
+  const [questionBankCount, setQuestionBankCount] = useState(0)
+  const [loading, setLoading] = useState(true)
+  const [savingAnswer, setSavingAnswer] = useState(false)
+  const [submitting, setSubmitting] = useState(false)
+  const [error, setError] = useState('')
+  const [resumed, setResumed] = useState(false)
+
   useEffect(() => {
-    if (expired) localStorage.removeItem(examKey)
-  }, [expired, examKey])
-  useEffect(() => {
-    if (!startedAt) return undefined
-    const updateRemaining = () => {
-      const remaining = Math.max(0, durationSeconds - Math.floor((Date.now() - startedAt) / 1000))
-      setSeconds(remaining)
-      if (remaining === 0) {
-        localStorage.removeItem(examKey)
-        setStartedAt(null)
-        setExpired(true)
+    let active = true
+    const loadAttempt = async () => {
+      setLoading(true)
+      setError('')
+      try {
+        const bankResponse = await fetch(`${API}/questions/?level=${level}&syllabus=3.0&limit=60`)
+        if (!bankResponse.ok) throw new Error('Could not load the examination question bank.')
+        const bankQuestions = await bankResponse.json()
+        if (!active) return
+        setQuestionBankCount(bankQuestions.length)
+
+        if (!student?.internal_id) return
+        let saved = null
+        try {
+          saved = JSON.parse(localStorage.getItem(examKey) || 'null')
+        } catch {
+          localStorage.removeItem(examKey)
+        }
+
+        let exam = null
+        if (saved?.attemptId) {
+          const savedResponse = await fetch(
+            `${API}/attempts/${saved.attemptId}/?student_id=${encodeURIComponent(student.internal_id)}`,
+          )
+          if (savedResponse.ok) exam = await savedResponse.json()
+          else localStorage.removeItem(examKey)
+        }
+        if (!exam) {
+          const activeResponse = await fetch(
+            `${API}/attempts/active/?student_id=${encodeURIComponent(student.internal_id)}&hsk_level=${level}&syllabus=3.0`,
+          )
+          if (!activeResponse.ok) throw new Error('Could not check for a saved examination.')
+          const activeResult = await activeResponse.json()
+          exam = activeResult.attempt
+        }
+        if (!active) return
+
+        if (!exam) {
+          setAttempt(null)
+          return
+        }
+        setAttempt(exam)
+        setSeconds(exam.remaining_seconds)
+        setAnswers(Object.fromEntries(
+          (exam.answers || []).map(answer => [answer.question, answer.selected_option]),
+        ))
+        const savedIndex = Number.isInteger(saved?.questionIndex) ? saved.questionIndex : 0
+        setQuestionIndex(Math.min(savedIndex, Math.max(0, exam.questions.length - 1)))
+        setResumed(!exam.completed)
+        localStorage.setItem(examKey, JSON.stringify({
+          attemptId: exam.id,
+          questionIndex: Math.min(savedIndex, Math.max(0, exam.questions.length - 1)),
+        }))
+      } catch (loadError) {
+        if (active) setError(loadError.message)
+      } finally {
+        if (active) setLoading(false)
       }
     }
-    updateRemaining()
-    const timer = setInterval(updateRemaining, 1000)
-    return () => clearInterval(timer)
-  }, [startedAt, durationSeconds, examKey])
-  const startOrResume = () => {
-    if (startedAt) {
-      setSuspended(false)
+    loadAttempt()
+    return () => { active = false }
+  }, [examKey, level, student?.internal_id])
+
+  const submitAttempt = useCallback(async (automatic = false) => {
+    if (!attempt || attempt.completed || submitting || !student?.internal_id) return
+    if (!automatic && !window.confirm('Submit this examination now? You cannot change answers after submission.')) return
+    setSubmitting(true)
+    setError('')
+    try {
+      const response = await fetch(`${API}/attempts/${attempt.id}/submit/`, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+          student_id: student.internal_id,
+          answers: attempt.questions.map(question => ({
+            question: question.id,
+            selected_option: answers[question.id] || null,
+          })),
+        }),
+      })
+      const result = await response.json()
+      if (!response.ok) throw new Error(result.detail || 'Could not submit this examination.')
+      setAttempt(result)
+      setSeconds(0)
+      setResumed(false)
+      localStorage.setItem(examKey, JSON.stringify({attemptId: result.id, questionIndex}))
+    } catch (submitError) {
+      setError(submitError.message)
+    } finally {
+      setSubmitting(false)
+    }
+  }, [answers, attempt, examKey, questionIndex, student?.internal_id, submitting])
+
+  useEffect(() => {
+    if (!attempt || attempt.completed || seconds === null) return undefined
+    const timer = setTimeout(() => {
+      if (seconds <= 0) submitAttempt(true)
+      else setSeconds(remaining => Math.max(0, remaining - 1))
+    }, seconds <= 0 ? 0 : 1000)
+    return () => clearTimeout(timer)
+  }, [attempt, seconds, submitAttempt])
+
+  const startAttempt = async () => {
+    if (!student?.internal_id) {
+      navigate('/register')
       return
     }
-    const timestamp = Date.now()
-    localStorage.setItem(examKey, String(timestamp))
-    setStartedAt(timestamp)
-    setSeconds(durationSeconds)
-    setExpired(false)
-    setSuspended(false)
+    setLoading(true)
+    setError('')
+    try {
+      const response = await fetch(`${API}/attempts/start/`, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+          student_id: student.internal_id,
+          hsk_level: level,
+          syllabus: '3.0',
+        }),
+      })
+      const exam = await response.json()
+      if (!response.ok) throw new Error(exam.detail || 'Could not start this examination.')
+      setAttempt(exam)
+      setAnswers(Object.fromEntries((exam.answers || []).map(answer => [answer.question, answer.selected_option])))
+      setQuestionIndex(0)
+      setSeconds(exam.remaining_seconds)
+      setResumed(false)
+      localStorage.setItem(examKey, JSON.stringify({attemptId: exam.id, questionIndex: 0}))
+    } catch (startError) {
+      setError(startError.message)
+    } finally {
+      setLoading(false)
+    }
   }
-  const time=`${Math.floor(seconds/60)}:${String(seconds%60).padStart(2,'0')}`
+
+  const saveAnswer = async optionId => {
+    const question = attempt?.questions[questionIndex]
+    if (!question || attempt.completed || savingAnswer) return
+    setAnswers(previous => ({...previous, [question.id]: optionId}))
+    setSavingAnswer(true)
+    setError('')
+    try {
+      const response = await fetch(`${API}/attempts/${attempt.id}/answers/`, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+          student_id: student.internal_id,
+          answers: [{question: question.id, selected_option: optionId}],
+        }),
+      })
+      const result = await response.json()
+      if (response.status === 409 && result.completed) {
+        setAttempt(result)
+        setSeconds(0)
+        return
+      }
+      if (!response.ok) throw new Error(result.detail || 'Could not save your answer.')
+    } catch (saveError) {
+      setError(saveError.message)
+    } finally {
+      setSavingAnswer(false)
+    }
+  }
+
+  const goToQuestion = nextIndex => {
+    const boundedIndex = Math.max(0, Math.min(nextIndex, attempt.questions.length - 1))
+    setQuestionIndex(boundedIndex)
+    localStorage.setItem(examKey, JSON.stringify({attemptId: attempt.id, questionIndex: boundedIndex}))
+  }
+
+  const startNewAttempt = () => {
+    localStorage.removeItem(examKey)
+    setAttempt(null)
+    setAnswers({})
+    setQuestionIndex(0)
+    setSeconds(null)
+    setResumed(false)
+  }
+
+  const time = seconds === null
+    ? '--:--'
+    : `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`
+  const currentQuestion = attempt?.questions[questionIndex]
+  const answerReview = attempt?.completed
+    ? Object.fromEntries(attempt.answers.map(answer => [answer.question, answer]))
+    : {}
+  const playQuestionAudio = () => {
+    if (!currentQuestion?.audio_url) return
+    stopPronunciationAudio()
+    activePronunciationAudio = new Audio(currentQuestion.audio_url)
+    activePronunciationAudio.play().catch(() => setError('Question audio could not be played.'))
+  }
+
   return <main className="content-page">
-    {expired ? <section className="exam-intro"><span className="eyebrow">TIME EXPIRED</span><h1>{level} examination time has ended</h1><p>This saved session has expired. Start a new examination when you are ready.</p><button className="button primary" onClick={startOrResume}>Start a new examination</button></section> :
-      !startedAt || suspended ? <section className="exam-intro"><span className="eyebrow">{startedAt ? 'SAVED EXAMINATION' : 'HSK 3.0 mock examination'}</span><h1>{startedAt ? `Continue ${level} Examination` : `${level} Examination`}</h1>{startedAt && <p>Your exam and countdown are saved on this device. Remaining time: {time}.</p>}<div className="exam-facts"><div><Clock3/><strong>{level==='HSK1'?35:55} minutes</strong><small>Duration</small></div><div><BookOpen/><strong>{level==='HSK1'?40:60} questions</strong><small>Total</small></div><div><Trophy/><strong>{level==='HSK1'?120:180}</strong><small>Passing score</small></div></div><button className="button primary" onClick={startOrResume}>{startedAt ? 'Resume examination' : 'Start examination'}</button></section> :
-      <section className="exam-running"><header><div><b>{level} Mock Examination</b><span>HSK 3.0</span></div></header><aside><strong>{time}</strong><small>Time remaining</small></aside><div className="exam-placeholder"><Headphones/><h2>Listening Section</h2><p>The timed exam session is saved on this device and its countdown will continue if you leave and return. The interactive mock-exam question set is not implemented yet.</p><button className="button secondary" onClick={()=>setSuspended(true)}>Save and exit</button></div></section>}
+    {loading ? <div className="loading">Loading examination...</div> : error && !attempt ? <section className="exam-intro"><p className="progress-error" role="alert">{error}</p></section> :
+      attempt?.completed ? <section className="exam-results">
+        <span className="eyebrow">EXAMINATION RESULTS</span>
+        <h1>{level} Practice Simulation</h1>
+        <div className="exam-result-summary">
+          <div><small>Scaled score</small><strong>{attempt.score} / {attempt.maximum_score}</strong></div>
+          <div><small>Correct</small><strong>{attempt.correct_count}</strong></div>
+          <div><small>Incorrect</small><strong>{attempt.incorrect_count}</strong></div>
+          <div><small>Unanswered</small><strong>{attempt.unanswered_count}</strong></div>
+        </div>
+        {attempt.is_full_length
+          ? <p className={attempt.passed ? 'exam-pass' : 'exam-fail'}>{attempt.passed ? 'Pass' : 'Not passed'} · {attempt.passing_score} required</p>
+          : <p className="resume-notice">This was a shortened practice simulation ({attempt.total_questions} of {attempt.required_question_count} target questions); it is not an official-length exam and does not determine an official pass or fail.</p>}
+        <h2 className="dashboard-title">Answer review</h2>
+        <div className="exam-review-list">{attempt.questions.map((question, itemIndex) => {
+          const review = answerReview[question.id]
+          return <article className="exam-review-item" key={question.id}>
+            <div className="exam-review-heading"><b>Question {itemIndex + 1}</b><span className={review?.is_correct ? 'exam-pass' : 'exam-fail'}>{review?.is_correct ? 'Correct' : review?.selected_option ? 'Incorrect' : 'Unanswered'}</span></div>
+            <h3>{question.prompt}</h3>
+            {review?.pinyin && <p className="pinyin">{review.pinyin}</p>}
+            <p>Your answer: {review?.selected_text || 'No answer'}</p>
+            <p>Correct answer: {review?.correct_text || 'Not available'}</p>
+            <small>{review?.explanation}</small>
+          </article>
+        })}</div>
+        <button className="button primary" onClick={startNewAttempt}>Start another practice simulation</button>
+      </section> :
+      attempt ? <section className="exam-running">
+        <header className="exam-live-header">
+          <div><span className="eyebrow">{level} · HSK {attempt.syllabus}</span><h1>Practice simulation</h1></div>
+          <div className="exam-clock"><Clock3/><strong>{time}</strong><small>Time remaining</small></div>
+        </header>
+        {resumed && <p className="resume-notice" role="status">Your examination was restored. Continue where you left off.</p>}
+        {!attempt.is_full_length && <p className="exam-bank-warning">Short practice simulation: {attempt.total_questions} verified questions are available; {attempt.required_question_count} would be needed for the full-length format.</p>}
+        {error && <p className="progress-error" role="alert">{error}</p>}
+        <div className="exam-layout">
+          <section className="question-card">
+            <div className="question-category">Question {questionIndex + 1} of {attempt.total_questions} · {currentQuestion.category}</div>
+            <h2>{currentQuestion.prompt}</h2>
+            {currentQuestion.audio_url && <button className="pronounce" onClick={playQuestionAudio}><Volume2/>Play question audio</button>}
+            <p className="answer-instruction">Select one answer. Your answer is saved as you go.</p>
+            <div className="options">{currentQuestion.options.map(option => <button
+              key={option.id}
+              className={answers[currentQuestion.id] === option.id ? 'option selected' : 'option'}
+              onClick={() => saveAnswer(option.id)}
+              disabled={savingAnswer}
+            ><span>{option.label}</span>{option.text}</button>)}</div>
+            <div className="question-actions">
+              <button className="button secondary" disabled={questionIndex === 0} onClick={() => goToQuestion(questionIndex - 1)}><ChevronLeft/>Previous</button>
+              {questionIndex < attempt.total_questions - 1
+                ? <button className="button primary" onClick={() => goToQuestion(questionIndex + 1)}>Next<ChevronRight/></button>
+                : <button className="button primary" onClick={() => submitAttempt(false)} disabled={submitting}>{submitting ? 'Submitting…' : 'Submit examination'}</button>}
+            </div>
+            {savingAnswer && <p className="pronunciation-status" role="status">Saving answer…</p>}
+          </section>
+          <aside className="question-nav"><h3>Questions</h3><div>{attempt.questions.map((question, itemIndex) => <button
+            key={question.id}
+            className={`${itemIndex === questionIndex ? 'active' : ''} ${answers[question.id] ? 'answered' : ''}`}
+            onClick={() => goToQuestion(itemIndex)}
+            aria-label={`Question ${itemIndex + 1}${answers[question.id] ? ', answered' : ', unanswered'}`}
+          >{itemIndex + 1}</button>)}</div><p>{Object.keys(answers).filter(questionId => answers[questionId]).length} answered</p></aside>
+        </div>
+      </section> :
+      <section className="exam-intro">
+        <span className="eyebrow">HSK 3.0 PRACTICE SIMULATION</span>
+        <h1>{level} Examination Practice</h1>
+        <div className="exam-facts">
+          <div><Clock3/><strong>{level === 'HSK1' ? 35 : 55} minutes</strong><small>Timer enforced by the server</small></div>
+          <div><BookOpen/><strong>{questionBankCount} questions available</strong><small>{level === 'HSK1' ? '40 target questions' : '60 target questions'}</small></div>
+          <div><Trophy/><strong>{level === 'HSK1' ? 120 : 180} / {level === 'HSK1' ? 200 : 300}</strong><small>HSK 3.0 full-length threshold</small></div>
+        </div>
+        {questionBankCount > 0 && questionBankCount < (level === 'HSK1' ? 40 : 60) && <p className="exam-bank-warning">The current verified bank has {questionBankCount} questions, so this is a shortened practice simulation, not a full-length HSK exam.</p>}
+        {!student?.internal_id && <p className="resume-notice">Register as a student before starting so your timed attempt can be saved.</p>}
+        {error && <p className="progress-error" role="alert">{error}</p>}
+        <button className="button primary" onClick={startAttempt} disabled={questionBankCount === 0}>{student?.internal_id ? 'Start examination' : 'Register to start'}</button>
+      </section>}
   </main>
 }
 

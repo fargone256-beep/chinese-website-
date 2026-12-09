@@ -11,8 +11,11 @@ from .serializers import QuestionSerializer
 def question_list(request):
     level = request.query_params.get('level', 'HSK1')
     category = request.query_params.get('category')
+    syllabus = request.query_params.get('syllabus')
     limit = int(request.query_params.get('limit', 20))
     questions = Question.objects.filter(hsk_level=level, verified=True)
+    if syllabus:
+        questions = questions.filter(syllabus=syllabus)
     if category:
         questions = questions.filter(category=category)
     questions = questions.order_by('?')[:max(1, min(limit, 60))]
