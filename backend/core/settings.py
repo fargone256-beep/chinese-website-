@@ -29,13 +29,18 @@ SECRET_KEY = os.getenv('DJANGO_SECRET_KEY', 'development-only-change-me')
 # SECURITY WARNING: don't run with debug turned on in production!
 DEBUG = os.getenv('DJANGO_DEBUG', 'True') == 'True'
 
-ALLOWED_HOSTS = [
-    host.strip()
-    for host in os.getenv('DJANGO_ALLOWED_HOSTS', 'localhost,127.0.0.1').split(',')
-    if host.strip()
-]
-if os.getenv('RENDER_EXTERNAL_HOSTNAME'):
-    ALLOWED_HOSTS.append(os.environ['RENDER_EXTERNAL_HOSTNAME'])
+allowed_hosts = os.getenv('DJANGO_ALLOWED_HOSTS', 'localhost,127.0.0.1').split(',')
+allowed_hosts.extend(
+    os.environ[name]
+    for name in (
+        'RENDER_EXTERNAL_HOSTNAME',
+        'VERCEL_URL',
+        'VERCEL_BRANCH_URL',
+        'VERCEL_PROJECT_PRODUCTION_URL',
+    )
+    if os.getenv(name)
+)
+ALLOWED_HOSTS = [host.strip() for host in allowed_hosts if host.strip()]
 
 
 # Application definition
