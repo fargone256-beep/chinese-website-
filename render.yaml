@@ -1,0 +1,16 @@
+services:
+  - type: web
+    name: hsk-masterclass
+    runtime: python
+    plan: free
+    buildCommand: npm --prefix frontend ci && npm --prefix frontend run build && python -m pip install -r backend/requirements.txt && python backend/manage.py collectstatic --noinput
+    startCommand: cd backend && python manage.py migrate --noinput && gunicorn core.wsgi:application --bind 0.0.0.0:$PORT
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.8
+      - key: DJANGO_SECRET_KEY
+        generateValue: true
+      - key: DJANGO_DEBUG
+        value: "False"
+      - key: DATABASE_URL
+        sync: false

@@ -7,8 +7,29 @@ import {
   UserRound, Volume2
 } from 'lucide-react'
 
-const API = import.meta.env.VITE_API_URL || 'http://127.0.0.1:8000/api'
+const API_BASE_URL = (
+  import.meta.env.VITE_API_URL || (import.meta.env.DEV ? 'http://127.0.0.1:8000/api' : '/api')
+).replace(/\/+$/, '')
 let activePronunciationAudio = null
+
+function apiUrl(path) {
+  return `${API_BASE_URL}${path}`
+}
+
+async function fetchApi(path, options) {
+  try {
+    const response = await fetch(apiUrl(path), options)
+    if (!response.headers.get('content-type')?.includes('application/json')) {
+      throw new Error(`The API returned an unexpected response (${response.status}). Check the API route and backend configuration.`)
+    }
+    return response
+  } catch (error) {
+    if (error instanceof TypeError) {
+      throw new Error('Could not reach the API. Check that the backend is online and the API URL is correct.')
+    }
+    throw error
+  }
+}
 
 function stopPronunciationAudio() {
   if (!activePronunciationAudio) return
@@ -130,7 +151,7 @@ function Register() {
   const submit = async e => {
     e.preventDefault(); setLoading(true); setError('')
     try {
-      const res = await fetch(`${API}/students/register/`, { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(form) })
+      const res = await fetchApi('/students/register/', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(form) })
       const data = await res.json()
       if (!res.ok) throw new Error(data.detail || 'Registration failed')
       localStorage.setItem('hsk_student', JSON.stringify(data))
@@ -168,7 +189,7 @@ function Dashboard() {
   const level = student?.hsk_level || 'HSK1'
   useEffect(() => {
     if (!student?.internal_id) return
-    fetch(`${API}/students/${student.internal_id}/progress/`)
+    fetchApi(`/students/${student.internal_id}/progress/`)
       .then(response => {
         if (!response.ok) throw new Error('Could not load your saved progress.')
         return response.json()
@@ -254,7 +275,7 @@ function Quiz({ level = 'HSK1' }) {
   useEffect(() => {
     if (questions.length) return undefined
     let active = true
-    fetch(`${API}/questions/?level=${level}&limit=10`)
+    fetchApi(`/questions/?level=${level}&limit=10`)
       .then(response => {
         if (!response.ok) throw new Error('Could not load questions. Please try again.')
         return response.json()
@@ -330,7 +351,7 @@ function Quiz({ level = 'HSK1' }) {
         question: q.id,
         selected_option: selected[q.id] || null,
       }))
-      const response = await fetch(`${API}/questions/grade/`, {
+      const response = await fetchApi('/questions/grade/', {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({
@@ -430,7 +451,7 @@ function MockExam({ level = 'HSK1' }) {
       setLoading(true)
       setError('')
       try {
-        const bankResponse = await fetch(`${API}/questions/?level=${level}&syllabus=3.0&limit=60`)
+        const bankResponse = await fetchApi(`/questions/?level=${level}&syllabus=3.0&limit=60`)
         if (!bankResponse.ok) throw new Error('Could not load the examination question bank.')
         const bankQuestions = await bankResponse.json()
         if (!active) return
@@ -446,15 +467,15 @@ function MockExam({ level = 'HSK1' }) {
 
         let exam = null
         if (saved?.attemptId) {
-          const savedResponse = await fetch(
-            `${API}/attempts/${saved.attemptId}/?student_id=${encodeURIComponent(student.internal_id)}`,
+          const savedResponse = await fetchApi(
+            `/attempts/${saved.attemptId}/?student_id=${encodeURIComponent(student.internal_id)}`,
           )
           if (savedResponse.ok) exam = await savedResponse.json()
           else localStorage.removeItem(examKey)
         }
         if (!exam) {
-          const activeResponse = await fetch(
-            `${API}/attempts/active/?student_id=${encodeURIComponent(student.internal_id)}&hsk_level=${level}&syllabus=3.0`,
+          const activeResponse = await fetchApi(
+            `/attempts/active/?student_id=${encodeURIComponent(student.internal_id)}&hsk_level=${level}&syllabus=3.0`,
           )
           if (!activeResponse.ok) throw new Error('Could not check for a saved examination.')
           const activeResult = await activeResponse.json()
@@ -494,7 +515,7 @@ function MockExam({ level = 'HSK1' }) {
     setSubmitting(true)
     setError('')
     try {
-      const response = await fetch(`${API}/attempts/${attempt.id}/submit/`, {
+      const response = await fetchApi(`/attempts/${attempt.id}/submit/`, {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({
@@ -535,7 +556,7 @@ function MockExam({ level = 'HSK1' }) {
     setLoading(true)
     setError('')
     try {
-      const response = await fetch(`${API}/attempts/start/`, {
+      const response = await fetchApi('/attempts/start/', {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({
@@ -566,7 +587,7 @@ function MockExam({ level = 'HSK1' }) {
     setSavingAnswer(true)
     setError('')
     try {
-      const response = await fetch(`${API}/attempts/${attempt.id}/answers/`, {
+      const response = await fetchApi(`/attempts/${attempt.id}/answers/`, {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({
@@ -709,7 +730,7 @@ function Results() {
   const [error, setError] = useState('')
   useEffect(() => {
     if (!student?.internal_id) return undefined
-    fetch(`${API}/students/${student.internal_id}/progress/`)
+    fetchApi(`/students/${student.internal_id}/progress/`)
       .then(response => {
         if (!response.ok) throw new Error('Could not load saved results.')
         return response.json()
